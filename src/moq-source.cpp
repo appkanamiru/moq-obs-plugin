@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <string>
+#include <deque>
+#include <vector>
 #include <errno.h>
 #include <time.h>
 
@@ -59,12 +61,25 @@ static AVCodecID codec_string_to_id(const char *codec, size_t len)
 	return AV_CODEC_ID_NONE;
 }
 
+// One buffered media frame, held by its moq handle until its playout time. The
+// encoded video / decoded PCM stays in libmoq's slab, so buffering costs a
+// handle + timestamp, not a full frame copy.
+struct PendingVideo {
+	int32_t id;     // moq video frame handle; closed when decoded or dropped
+	uint64_t ts_us; // presentation timestamp, for playout scheduling
+};
+struct PendingAudio {
+	int32_t id;     // moq audio frame handle; freed when output or dropped
+	uint64_t ts_us;
+};
+
 struct moq_source {
 	obs_source_t *source;
 
 	// Settings - current active connection settings
 	char *url;
 	char *broadcast;
+	int64_t latency_ms; // Reorder/jitter buffer for video (moq_consume_video_ordered)
 
 	// Shutdown flag - set when destroy begins, callbacks should exit early
 	std::atomic<bool> shutting_down;
@@ -86,8 +101,12 @@ struct moq_source {
 	int32_t origin;
 	int32_t session;
 	int32_t consume;
+	int32_t consume_announced_task; // Wait handle from moq_origin_consume_announced
 	int32_t catalog_handle;
 	int32_t video_track;
+	int32_t audio_track;         // Raw-PCM audio consumer (moq_consume_audio_raw), -1 if none
+	uint32_t audio_sample_rate;  // Decoded PCM rate, for obs_source_audio
+	uint32_t audio_channels;     // Decoded PCM channel count, for obs_source_audio
 
 	// Decoder state
 	AVCodecContext *codec_ctx;
@@ -101,6 +120,28 @@ struct moq_source {
 	// Output frame buffer
 	struct obs_source_frame frame;
 	uint8_t *frame_buffer;
+
+	// Stall detection: blank the source to transparent when frames stop arriving
+	// (broadcast ended), instead of freezing on the last frame.
+	uint64_t last_frame_ns; // os_gettime_ns of last output video frame (0 = none yet)
+	bool blanked;           // true once we blanked on a stalled/stopped stream
+
+	// Playout buffer (SRTLA-style): when latency_ms > 0, frames are held and
+	// released on the media timeline `latency_ms` behind the live edge, so
+	// recovered/reordered data slots in before its play time and output stays
+	// smooth at the cost of that delay. Queues hold moq frame handles; drained by
+	// moq_source_video_tick. All guarded by mutex.
+	std::deque<PendingVideo> *vqueue;
+	std::deque<PendingAudio> *aqueue;
+	// The fixed-anchor playout buffer is too fragile on real fluctuating signal
+	// (it stalls on timeline discontinuities and can't grow adaptively on
+	// underrun), so it is disabled: latency_ms drives only the container skip
+	// budget (resilience), output stays realtime. A robust version needs the
+	// browser player's adaptive jitter-buffer logic. Flip to re-enable.
+	bool buffer_enabled;
+	bool play_anchored;         // true once the media->wall mapping is set
+	uint64_t play_anchor_ns;    // wall time (os_gettime_ns) mapped to play_anchor_ts_us
+	uint64_t play_anchor_ts_us; // media timestamp mapped to play_anchor_ns
 
 	// Threading
 	pthread_mutex_t mutex;
@@ -149,10 +190,16 @@ static void moq_source_get_defaults(obs_data_t *settings);
 
 // MoQ callbacks
 static void on_session_status(void *user_data, int32_t code);
+static void on_broadcast_ready(void *user_data, int32_t broadcast);
 static void on_catalog(void *user_data, int32_t catalog);
 static void on_video_frame(void *user_data, int32_t frame_id);
+static void on_audio_frame(void *user_data, int32_t frame_id);
 
 // Helper functions
+static void moq_source_setup_audio(struct moq_source *ctx, int32_t catalog, uint32_t current_gen);
+static void moq_source_anchor_locked(struct moq_source *ctx, uint64_t ts_us, uint64_t now_ns);
+static void moq_source_trim_locked(struct moq_source *ctx);
+static void moq_source_output_audio_frame(struct moq_source *ctx, const struct moq_audio_frame *af);
 static void moq_source_reconnect(struct moq_source *ctx);
 static void moq_source_disconnect_locked(struct moq_source *ctx);
 static void moq_source_blank_video(struct moq_source *ctx);
@@ -179,8 +226,21 @@ static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 	ctx->origin = -1;
 	ctx->session = -1;
 	ctx->consume = -1;
+	ctx->consume_announced_task = -1;
 	ctx->catalog_handle = -1;
 	ctx->video_track = -1;
+	ctx->audio_track = -1;
+	ctx->audio_sample_rate = 0;
+	ctx->audio_channels = 0;
+	ctx->latency_ms = 500;
+	ctx->last_frame_ns = 0;
+	ctx->blanked = false;
+	ctx->vqueue = new std::deque<PendingVideo>();
+	ctx->aqueue = new std::deque<PendingAudio>();
+	ctx->buffer_enabled = false; // see the note on buffer_enabled in struct moq_source
+	ctx->play_anchored = false;
+	ctx->play_anchor_ns = 0;
+	ctx->play_anchor_ts_us = 0;
 
 	// Initialize decoder state
 	ctx->codec_ctx = NULL;
@@ -254,7 +314,10 @@ static void moq_source_destroy(void *data)
 
 	bfree(ctx->url);
 	bfree(ctx->broadcast);
-	// Note: frame_buffer is already freed by moq_source_disconnect_locked
+	// Note: frame_buffer is already freed by moq_source_disconnect_locked.
+	// Queues were emptied (and their handles closed) by moq_source_disconnect_locked.
+	delete ctx->vqueue;
+	delete ctx->aqueue;
 
 	pthread_cond_destroy(&ctx->refs_zero);
 	pthread_mutex_destroy(&ctx->mutex);
@@ -294,6 +357,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 
 	const char *url = obs_data_get_string(settings, "url");
 	const char *broadcast = obs_data_get_string(settings, "broadcast");
+	int64_t latency_ms = obs_data_get_int(settings, "latency_ms");
 
 	pthread_mutex_lock(&ctx->mutex);
 
@@ -303,13 +367,15 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	bool broadcast_changed = (!ctx->broadcast && broadcast && strlen(broadcast) > 0) ||
 				 (ctx->broadcast && !broadcast) ||
 				 (ctx->broadcast && broadcast && strcmp(ctx->broadcast, broadcast) != 0);
-	bool settings_changed = url_changed || broadcast_changed;
+	bool latency_changed = ctx->latency_ms != latency_ms;
+	bool settings_changed = url_changed || broadcast_changed || latency_changed;
 
 	// Store the new settings
 	bfree(ctx->url);
 	ctx->url = bstrdup(url);
 	bfree(ctx->broadcast);
 	ctx->broadcast = bstrdup(broadcast);
+	ctx->latency_ms = latency_ms;
 
 	// Check if new settings are valid for connection
 	bool valid = ctx->url && ctx->broadcast && strlen(ctx->url) > 0 && strlen(ctx->broadcast) > 0;
@@ -334,6 +400,7 @@ static void moq_source_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "url", "http://localhost:4443");
 	obs_data_set_default_string(settings, "broadcast", "obs/test");
+	obs_data_set_default_int(settings, "latency_ms", 500);
 }
 
 static obs_properties_t *moq_source_properties(void *data)
@@ -344,6 +411,7 @@ static obs_properties_t *moq_source_properties(void *data)
 
 	obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
 	obs_properties_add_text(props, "broadcast", "Broadcast", OBS_TEXT_DEFAULT);
+	obs_properties_add_int(props, "latency_ms", "Latency (ms)", 0, 10000, 50);
 
 	return props;
 }
@@ -408,6 +476,168 @@ static void on_session_status(void *user_data, int32_t code)
 	}
 }
 
+// Sets the media->wall clock mapping on the first buffered frame, and re-anchors
+// (dropping the stale queue) on a large backward timestamp jump, e.g. a broadcast
+// restart. Caller holds ctx->mutex.
+static void moq_source_anchor_locked(struct moq_source *ctx, uint64_t ts_us, uint64_t now_ns)
+{
+	if (ctx->play_anchored && ts_us + 1000000ULL < ctx->play_anchor_ts_us) {
+		for (const PendingVideo &pv : *ctx->vqueue)
+			moq_consume_frame_close(pv.id);
+		ctx->vqueue->clear();
+		for (const PendingAudio &pa : *ctx->aqueue)
+			moq_consume_audio_raw_frame_free(pa.id);
+		ctx->aqueue->clear();
+		ctx->play_anchored = false;
+	}
+	if (!ctx->play_anchored) {
+		ctx->play_anchor_ns = now_ns + (uint64_t)ctx->latency_ms * 1000000ULL;
+		ctx->play_anchor_ts_us = ts_us;
+		ctx->play_anchored = true;
+	}
+}
+
+// Bounds memory if the source is not being rendered (video_tick not draining):
+// drops the oldest buffered frames once a queue spans more than ~3x the buffer.
+// Caller holds ctx->mutex.
+static void moq_source_trim_locked(struct moq_source *ctx)
+{
+	uint64_t cap_us = ((uint64_t)ctx->latency_ms * 3 + 3000) * 1000;
+	while (ctx->vqueue->size() > 1 && ctx->vqueue->back().ts_us - ctx->vqueue->front().ts_us > cap_us) {
+		moq_consume_frame_close(ctx->vqueue->front().id);
+		ctx->vqueue->pop_front();
+	}
+	while (ctx->aqueue->size() > 1 && ctx->aqueue->back().ts_us - ctx->aqueue->front().ts_us > cap_us) {
+		moq_consume_audio_raw_frame_free(ctx->aqueue->front().id);
+		ctx->aqueue->pop_front();
+	}
+}
+
+// Hands one decoded PCM frame to OBS as interleaved float, with the same
+// timestamp clock as video so OBS keeps A/V in sync.
+static void moq_source_output_audio_frame(struct moq_source *ctx, const struct moq_audio_frame *af)
+{
+	pthread_mutex_lock(&ctx->mutex);
+	uint32_t sample_rate = ctx->audio_sample_rate;
+	uint32_t channels = ctx->audio_channels;
+	bool shutting = ctx->shutting_down.load();
+	pthread_mutex_unlock(&ctx->mutex);
+
+	if (shutting || sample_rate == 0 || channels == 0 || !af->data || af->data_size == 0)
+		return;
+
+	struct obs_source_audio out = {};
+	out.data[0] = af->data; // interleaved f32, all channels in one plane
+	out.frames = (uint32_t)(af->data_size / (channels * sizeof(float)));
+	out.speakers = (channels == 1) ? SPEAKERS_MONO : SPEAKERS_STEREO;
+	out.format = AUDIO_FORMAT_FLOAT;
+	out.samples_per_sec = sample_rate;
+	out.timestamp = af->timestamp_us * 1000; // ns, same clock as video frames
+	obs_source_output_audio(ctx->source, &out);
+}
+
+// Delivers one decoded PCM audio frame (frame_id > 0), then a terminal code
+// (0 clean close, < 0 error). With a playout buffer we queue the handle for
+// timed release; otherwise we output immediately.
+static void on_audio_frame(void *user_data, int32_t frame_id)
+{
+	struct moq_source *ctx = (struct moq_source *)user_data;
+
+	// Hold the audio subscription's reference for the callback's lifetime;
+	// release it on the terminal callback (frame_id <= 0).
+	subscription_ref ref(ctx, frame_id <= 0);
+
+	if (frame_id <= 0) {
+		if (frame_id < 0)
+			LOG_ERROR("Audio subscription error: %d", frame_id);
+		else
+			LOG_DEBUG("Audio subscription closed cleanly");
+		return;
+	}
+
+	struct moq_audio_frame af;
+	if (moq_consume_audio_raw_frame(frame_id, &af) < 0) {
+		moq_consume_audio_raw_frame_free(frame_id);
+		return;
+	}
+
+	// Buffered path: queue the handle (freed later by video_tick on release).
+	pthread_mutex_lock(&ctx->mutex);
+	bool queued = false;
+	if (ctx->buffer_enabled && ctx->latency_ms > 0 && !ctx->shutting_down.load()) {
+		moq_source_anchor_locked(ctx, af.timestamp_us, os_gettime_ns());
+		ctx->aqueue->push_back(PendingAudio{frame_id, af.timestamp_us});
+		moq_source_trim_locked(ctx);
+		queued = true;
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+	if (queued)
+		return;
+
+	// Immediate path (latency 0): output and free now.
+	moq_source_output_audio_frame(ctx, &af);
+	moq_consume_audio_raw_frame_free(frame_id);
+}
+
+// Subscribes to the broadcast's audio track (index 0) from a catalog snapshot,
+// if it has one. Mirrors the video path: libmoq decodes Opus to interleaved
+// float PCM at the track's native rate/channels (no resample) and delivers it to
+// on_audio_frame. A broadcast without audio (config query fails) stays
+// video-only. Caller still owns `catalog` and frees the snapshot afterwards.
+static void moq_source_setup_audio(struct moq_source *ctx, int32_t catalog, uint32_t current_gen)
+{
+	struct moq_audio_config audio_config;
+	if (moq_consume_audio_config(catalog, 0, &audio_config) < 0) {
+		LOG_INFO("No audio track in catalog; video only");
+		return;
+	}
+
+	pthread_mutex_lock(&ctx->mutex);
+	ctx->audio_sample_rate = audio_config.sample_rate;
+	ctx->audio_channels = audio_config.channel_count;
+	uint64_t latency_ms = (uint64_t)ctx->latency_ms;
+	// Pre-account for the audio subscription before handing ctx to libmoq, so its
+	// reference is in place the instant the subscription exists. Undone below only
+	// if creation fails (then no terminal callback ever fires).
+	ctx->refs++;
+	pthread_mutex_unlock(&ctx->mutex);
+
+	struct moq_audio_decoder_output output = {};
+	// 3 == MOQ_AUDIO_FORMAT_F32 (interleaved float). The enum isn't emitted into
+	// moq.h (ABI fields are u32), so use the discriminant directly. Maps to OBS's
+	// AUDIO_FORMAT_FLOAT.
+	output.format = 3;
+	output.sample_rate = audio_config.sample_rate;
+	output.channels = audio_config.channel_count;
+	output.latency_max_ms = latency_ms;
+
+	int32_t audio = moq_consume_audio_raw(catalog, 0, &output, on_audio_frame, ctx);
+	if (audio < 0) {
+		LOG_ERROR("Failed to subscribe to audio track: %d", audio);
+		pthread_mutex_lock(&ctx->mutex);
+		if (--ctx->refs == 0)
+			pthread_cond_broadcast(&ctx->refs_zero);
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->generation == current_gen && !ctx->shutting_down.load()) {
+		// A catalog update can arrive while audio is already subscribed; close the
+		// previous one so its terminal callback releases its reference.
+		int32_t old_audio = ctx->audio_track;
+		ctx->audio_track = audio;
+		pthread_mutex_unlock(&ctx->mutex);
+		if (old_audio >= 0)
+			moq_consume_audio_raw_close(old_audio);
+		LOG_INFO("Subscribed to audio track (%u Hz, %u ch)", audio_config.sample_rate, audio_config.channel_count);
+	} else {
+		// Stale or shutting down: close it; its terminal releases the reference.
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_audio_raw_close(audio);
+	}
+}
+
 static void on_catalog(void *user_data, int32_t catalog)
 {
 	struct moq_source *ctx = (struct moq_source *)user_data;
@@ -465,12 +695,20 @@ static void on_catalog(void *user_data, int32_t catalog)
 	// below only if creation fails.
 	pthread_mutex_lock(&ctx->mutex);
 	ctx->refs++;
+	uint64_t latency_ms = (uint64_t)ctx->latency_ms;
 	pthread_mutex_unlock(&ctx->mutex);
 
 	// Subscribe to the video track (index 0). This takes the catalog snapshot,
 	// not the consume handle, and does not retain it - so free the snapshot
-	// immediately after.
-	int32_t track = moq_consume_video_ordered(catalog, 0, 0, on_video_frame, ctx);
+	// immediately after. latency_ms is the reorder/jitter buffer (like the web
+	// player's latency): frames are held up to this long to reassemble groups
+	// arriving out of order before a missing one is skipped.
+	int32_t track = moq_consume_video_ordered(catalog, 0, latency_ms, on_video_frame, ctx);
+
+	// Set up audio from the same snapshot before it is freed. Independent of the
+	// video result; a broadcast without an audio track stays video-only.
+	moq_source_setup_audio(ctx, catalog, current_gen);
+
 	moq_consume_catalog_free(catalog);
 	if (track < 0) {
 		LOG_ERROR("Failed to subscribe to video track: %d", track);
@@ -528,8 +766,25 @@ static void on_video_frame(void *user_data, int32_t frame_id)
 		moq_consume_frame_close(frame_id);
 		return;
 	}
+	// Buffered path: peek the timestamp and queue the handle for timed release
+	// (video_tick decodes + closes it). The encoded payload stays in libmoq's
+	// slab until then, so this holds a handle, not a copy.
+	bool queued = false;
+	if (ctx->buffer_enabled && ctx->latency_ms > 0) {
+		struct moq_frame fd;
+		if (moq_consume_frame(frame_id, &fd) >= 0) {
+			moq_source_anchor_locked(ctx, fd.timestamp_us, os_gettime_ns());
+			ctx->vqueue->push_back(PendingVideo{frame_id, fd.timestamp_us});
+			moq_source_trim_locked(ctx);
+			queued = true;
+		}
+	}
 	pthread_mutex_unlock(&ctx->mutex);
 
+	if (queued)
+		return;
+
+	// Immediate path (latency 0, or peek failed): decode + close now.
 	moq_source_decode_frame(ctx, frame_id);
 }
 
@@ -649,13 +904,28 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 	char *broadcast_copy = bstrdup(ctx->broadcast);
 	pthread_mutex_unlock(&ctx->mutex);
 
-	// Consume broadcast by path
-	int32_t consume = moq_origin_consume(origin, broadcast_copy, strlen(broadcast_copy));
-	if (consume < 0) {
-		LOG_ERROR("Failed to consume broadcast '%s': %d", broadcast_copy, consume);
+	// Pre-account for the consume-announced task before handing ctx to libmoq,
+	// so its reference is in place the instant the task exists (see the note on
+	// subscription_ref). Its terminal callback (broadcast <= 0 in
+	// on_broadcast_ready) releases it. Undone below only if the call fails
+	// immediately, since then no callback ever fires.
+	pthread_mutex_lock(&ctx->mutex);
+	ctx->refs++;
+	pthread_mutex_unlock(&ctx->mutex);
+
+	// Wait until the broadcast is announced, then consume it. A synchronous
+	// moq_origin_consume here races announcement gossip and usually returns
+	// BroadcastNotFound right after connecting; the announced variant delivers
+	// the handle via on_broadcast_ready once the announcement arrives.
+	int32_t task =
+		moq_origin_consume_announced(origin, broadcast_copy, strlen(broadcast_copy), on_broadcast_ready, ctx);
+	if (task < 0) {
+		LOG_ERROR("Failed to start consume for '%s': %d", broadcast_copy, task);
 		bfree(broadcast_copy);
-		// Failed to consume - clean up session/origin
 		pthread_mutex_lock(&ctx->mutex);
+		// No task was created, so no terminal callback fires; undo the ref.
+		if (--ctx->refs == 0)
+			pthread_cond_broadcast(&ctx->refs_zero);
 		if (ctx->generation == expected_gen) {
 			if (ctx->session >= 0) {
 				moq_session_close(ctx->session);
@@ -672,30 +942,69 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 	}
 
 	pthread_mutex_lock(&ctx->mutex);
-	// Verify generation hasn't changed while we were waiting
-	if (ctx->generation != expected_gen) {
+	if (ctx->generation == expected_gen && !ctx->shutting_down.load()) {
+		ctx->consume_announced_task = task;
 		pthread_mutex_unlock(&ctx->mutex);
-		LOG_INFO("Generation changed during consume setup, cleaning up");
-		moq_consume_close(consume);
-		bfree(broadcast_copy);
+	} else {
+		// Stale or shutting down: cancel the wait; its terminal callback releases
+		// the reference added above.
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_origin_consume_announced_close(task);
+	}
+
+	LOG_INFO("Waiting for broadcast announcement: %s", broadcast_copy);
+	bfree(broadcast_copy);
+}
+
+// Delivers the broadcast once it has been announced. libmoq calls this with a
+// positive broadcast handle first, then a terminal code (0 when the wait ends
+// normally - which happens right after a successful handle, or after
+// cancellation - or a negative error). On the handle we set up the catalog
+// subscription exactly like the old synchronous consume path; the terminal only
+// clears the task handle, releases this task's reference, and reports errors.
+static void on_broadcast_ready(void *user_data, int32_t broadcast)
+{
+	struct moq_source *ctx = (struct moq_source *)user_data;
+
+	// Hold this task's reference for the callback's lifetime; release it on the
+	// terminal callback (broadcast <= 0).
+	subscription_ref ref(ctx, broadcast <= 0);
+
+	if (broadcast <= 0) {
+		pthread_mutex_lock(&ctx->mutex);
+		ctx->consume_announced_task = -1;
+		bool report_error = broadcast < 0 && !ctx->shutting_down.load();
+		pthread_mutex_unlock(&ctx->mutex);
+		if (broadcast < 0) {
+			LOG_ERROR("Failed to consume announced broadcast: %d", broadcast);
+			if (report_error)
+				moq_source_blank_video(ctx);
+		} else {
+			LOG_DEBUG("Broadcast wait finished");
+		}
 		return;
 	}
-	ctx->consume = consume;
-	pthread_mutex_unlock(&ctx->mutex);
 
-	// Pre-account for the catalog subscription before handing ctx to libmoq, so
-	// its reference is in place the instant the subscription exists (see the
-	// note on subscription_ref). Undone below only if creation fails.
+	// broadcast > 0: the announced broadcast handle. Proceed like the old
+	// synchronous consume path from here.
 	pthread_mutex_lock(&ctx->mutex);
+	uint32_t expected_gen = ctx->generation;
+	if (ctx->shutting_down.load() || ctx->origin < 0) {
+		pthread_mutex_unlock(&ctx->mutex);
+		LOG_INFO("Broadcast announced but source is tearing down; dropping handle");
+		moq_consume_close(broadcast);
+		return;
+	}
+	ctx->consume = broadcast;
+	// Pre-account for the catalog subscription before handing ctx to libmoq, so
+	// its reference is in place the instant the subscription exists.
 	ctx->refs++;
 	pthread_mutex_unlock(&ctx->mutex);
 
 	// Subscribe to catalog updates
-	int32_t catalog_handle = moq_consume_catalog(consume, on_catalog, ctx);
+	int32_t catalog_handle = moq_consume_catalog(broadcast, on_catalog, ctx);
 	if (catalog_handle < 0) {
-		LOG_ERROR("Failed to subscribe to catalog for '%s': %d", broadcast_copy, catalog_handle);
-		bfree(broadcast_copy);
-		// Failed to get catalog - clean up
+		LOG_ERROR("Failed to subscribe to catalog: %d", catalog_handle);
 		pthread_mutex_lock(&ctx->mutex);
 		// No subscription was created, so no terminal will fire; undo the ref.
 		if (--ctx->refs == 0)
@@ -720,10 +1029,8 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 	}
 
 	// The catalog subscription now exists and will deliver a terminal on_catalog
-	// (<= 0) that releases the reference added above. Store the subscription
-	// handle so disconnect can close it, which makes that terminal fire promptly.
-	// (This is the real subscription handle, distinct from the catalog snapshot
-	// ids delivered to on_catalog.)
+	// (<= 0) that releases the reference added above. Store the handle so
+	// disconnect can close it, which makes that terminal fire promptly.
 	pthread_mutex_lock(&ctx->mutex);
 	if (ctx->generation == expected_gen && !ctx->shutting_down.load()) {
 		ctx->catalog_handle = catalog_handle;
@@ -734,8 +1041,7 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 		moq_consume_catalog_close(catalog_handle);
 	}
 
-	LOG_INFO("Consuming broadcast: %s", broadcast_copy);
-	bfree(broadcast_copy);
+	LOG_INFO("Consuming announced broadcast");
 }
 
 // NOTE: Caller must hold ctx->mutex when calling this function.
@@ -752,9 +1058,32 @@ static void moq_source_disconnect_locked(struct moq_source *ctx)
 		ctx->video_track = -1;
 	}
 
+	if (ctx->audio_track >= 0) {
+		moq_consume_audio_raw_close(ctx->audio_track);
+		ctx->audio_track = -1;
+	}
+
+	// Release any buffered playout frames, closing their moq handles.
+	if (ctx->vqueue) {
+		for (const PendingVideo &pv : *ctx->vqueue)
+			moq_consume_frame_close(pv.id);
+		ctx->vqueue->clear();
+	}
+	if (ctx->aqueue) {
+		for (const PendingAudio &pa : *ctx->aqueue)
+			moq_consume_audio_raw_frame_free(pa.id);
+		ctx->aqueue->clear();
+	}
+	ctx->play_anchored = false;
+
 	if (ctx->catalog_handle >= 0) {
 		moq_consume_catalog_close(ctx->catalog_handle);
 		ctx->catalog_handle = -1;
+	}
+
+	if (ctx->consume_announced_task >= 0) {
+		moq_origin_consume_announced_close(ctx->consume_announced_task);
+		ctx->consume_announced_task = -1;
 	}
 
 	if (ctx->consume >= 0) {
@@ -1156,6 +1485,8 @@ static void moq_source_decode_frame(struct moq_source *ctx, int32_t frame_id)
 	// delivers microseconds.
 	ctx->frame.timestamp = frame_data.timestamp_us * 1000;
 	obs_source_output_video(ctx->source, &ctx->frame);
+	ctx->last_frame_ns = os_gettime_ns();
+	ctx->blanked = false;
 
 	av_frame_free(&frame);
 	pthread_mutex_unlock(&ctx->mutex);
@@ -1163,12 +1494,79 @@ static void moq_source_decode_frame(struct moq_source *ctx, int32_t frame_id)
 }
 
 // Registration function
+// Called by OBS every frame. Blanks the source to transparent once frames have
+// stopped arriving for longer than the latency budget (broadcast ended), instead
+// of freezing on the last frame. The threshold scales with latency so a normal
+// repair (frames pausing up to latency ms) does not trip it - only a real stop.
+static void moq_source_video_tick(void *data, float seconds)
+{
+	UNUSED_PARAMETER(seconds);
+	struct moq_source *ctx = (struct moq_source *)data;
+
+	// Release buffered frames whose playout time has arrived. Pop the due handles
+	// under the lock, then decode/output them without it (decode takes the lock
+	// itself). release = anchor_wall + (frame_ts - anchor_ts).
+	std::vector<int32_t> due_video;
+	std::vector<int32_t> due_audio;
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->play_anchored) {
+		uint64_t now = os_gettime_ns();
+		while (!ctx->vqueue->empty()) {
+			const PendingVideo &f = ctx->vqueue->front();
+			int64_t rel = (int64_t)ctx->play_anchor_ns +
+				      ((int64_t)f.ts_us - (int64_t)ctx->play_anchor_ts_us) * 1000;
+			if (rel > (int64_t)now)
+				break;
+			due_video.push_back(f.id);
+			ctx->vqueue->pop_front();
+		}
+		while (!ctx->aqueue->empty()) {
+			const PendingAudio &f = ctx->aqueue->front();
+			int64_t rel = (int64_t)ctx->play_anchor_ns +
+				      ((int64_t)f.ts_us - (int64_t)ctx->play_anchor_ts_us) * 1000;
+			if (rel > (int64_t)now)
+				break;
+			due_audio.push_back(f.id);
+			ctx->aqueue->pop_front();
+		}
+		// Fully drained: unanchor so a gap/restart re-anchors the buffer.
+		if (ctx->vqueue->empty() && ctx->aqueue->empty())
+			ctx->play_anchored = false;
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+
+	for (int32_t id : due_video)
+		moq_source_decode_frame(ctx, id); // decodes, outputs, closes; sets last_frame_ns
+	for (int32_t id : due_audio) {
+		struct moq_audio_frame af;
+		if (moq_consume_audio_raw_frame(id, &af) >= 0)
+			moq_source_output_audio_frame(ctx, &af);
+		moq_consume_audio_raw_frame_free(id);
+	}
+
+	pthread_mutex_lock(&ctx->mutex);
+	bool do_blank = false;
+	if (!ctx->blanked && ctx->last_frame_ns != 0 && !ctx->shutting_down.load()) {
+		uint64_t threshold_ns = ((uint64_t)ctx->latency_ms + 1500) * 1000000ULL;
+		if (os_gettime_ns() - ctx->last_frame_ns > threshold_ns) {
+			ctx->blanked = true;
+			do_blank = true;
+		}
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+
+	if (do_blank) {
+		obs_source_output_video(ctx->source, NULL);
+		LOG_INFO("Stream stalled/stopped; blanked source");
+	}
+}
+
 void register_moq_source()
 {
 	struct obs_source_info info = {};
 	info.id = "moq_source";
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE;
+	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
 	info.get_name = [](void *) -> const char * {
 		return "Moq Source (MoQ)";
 	};
@@ -1177,6 +1575,7 @@ void register_moq_source()
 	info.update = moq_source_update;
 	info.get_defaults = moq_source_get_defaults;
 	info.get_properties = moq_source_properties;
+	info.video_tick = moq_source_video_tick;
 
 	obs_register_source(&info);
 }
